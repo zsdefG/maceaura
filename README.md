@@ -1,5 +1,7 @@
 # MaceAura
 
+> 中文文档 / Chinese: [README.zh-CN.md](README.zh-CN.md)
+
 **MaceKill add-on** (not a standalone mod). Adds three ways to land a mace smash - normal melee, a teleport strike, and a hold-to-charge drop - plus floating damage numbers, landing prediction, a rhythm ring and shield-break overlays.
 
 All UI and settings come from the NightX screen provided by [MaceKill](https://github.com/zsdefG/macekill).
