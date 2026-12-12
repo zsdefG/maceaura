@@ -23,6 +23,10 @@ Without MaceKill the mod refuses to load.
 
 Open the shared GUI with **F12** (or `/macekill gui`), then switch to the `MaceAura ·插件` tab.
 
+## Legacy builds
+
+Older versions (including the pre-add-on 1.9.x / 1.14.x builds) are archived in [zsdefG/macekill-legacy](https://github.com/zsdefG/macekill-legacy).
+
 ## License
 
 MIT.
