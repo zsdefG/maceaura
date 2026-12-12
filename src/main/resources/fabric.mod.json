@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "maceaura",
+  "version": "${version}",
+  "name": "MaceAura (MaceKill Addon)",
+  "icon": "assets/maceaura/icon.png",
+  "description": "Add-on for MaceKill (not a standalone mod): three ways to land a mace smash - melee on the invulnerability window, a teleport strike, and a hold-to-charge drop - plus an independent Target module, built on MaceKill's NightX API.",
+  "authors": ["zsdefG"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["dev.maceaura.MaceAuraClient"]
+  },
+  "custom": {
+    "macekill:role": "addon",
+    "macekill:host": "macekill"
+  },
+  "depends": {
+    "fabricloader": ">=0.16",
+    "minecraft": "~1.21",
+    "macekill": ">=2.0.9"
+  }
+}
