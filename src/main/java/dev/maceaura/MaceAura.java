@@ -141,7 +141,7 @@ final class MaceAura implements ChargeController.Host {
                     chargeWorthIt = false;
                 } else {
                     chargeWorthIt = true;
-                    smartHeight = heightForHealth(hp);
+                    smartHeight = heightForHealth(focus);
                 }
             } else {
                 smartHeight = bestChargeHeight();
@@ -253,6 +253,11 @@ final class MaceAura implements ChargeController.Host {
         }
 
         if (ticks - lastAttackTick < settings.hitInterval + intervalPenalty) {
+            return;
+        }
+        // The host just got corrected by the server; swinging now would trigger another spoof and
+        // another correction, which is what the player sees as rubber-banding.
+        if (dev.macekill.api.MaceApi.spoofCoolingDown()) {
             return;
         }
 
@@ -692,12 +697,111 @@ final class MaceAura implements ChargeController.Host {
      * to the auto range. A low-health mob therefore gets a short hop instead of a full 34-block
      * climb, which is where most of the wasted time was.
      */
-    private int heightForHealth(double hp) {
+    private int heightForHealth(LivingEntity target) {
+        double hp = effectiveHealth(target);
         double perBlock = Math.max(0.5, perBlock());
-        int need = (int) Math.ceil((hp - baseDamage()) / perBlock);
         int low = Math.max(4, (int) Math.ceil(settings.chargeRelease));
         int high = (int) Math.min(settings.autoChargeMax, 120.0);
-        return Math.max(low, Math.min(high, need));
+        // Brute force beats inverting the armour formula: the damage reduction itself depends on
+        // the raw damage, so there is no single linear "per block" value for an armoured player.
+        for (int height = low; height <= high; height++) {
+            double raw = baseDamage() + perBlock * height;
+            if (effectiveDamage(target, raw) >= hp) {
+                return height;
+            }
+        }
+        return high;
+    }
+
+    /**
+     * Rough "damage the server will actually apply" for a target, used only to size the fall:
+     * armour points (reduced by Breach), armour toughness, Protection enchantments and Resistance.
+     * It deliberately ignores absorption timers and shields, and clamps rather than throwing.
+     */
+    private double effectiveDamage(LivingEntity target, double raw) {
+        // A raised shield eats the whole mace hit; MaceKill's axe-before-mace path is what opens
+        // it, so the model does not pretend a bigger fall would punch through.
+        if (target.isBlocking()) {
+            return 0.0;
+        }
+        double armor = target.getArmorValue() * (1.0 - 0.15 * breachLevel());
+        double toughness = 0.0;
+        try {
+            toughness = target.getAttributeValue(
+                    net.minecraft.world.entity.ai.attributes.Attributes.ARMOR_TOUGHNESS);
+        } catch (RuntimeException ignored) {
+            toughness = 0.0;
+        }
+        double reduction = Math.min(20.0,
+                Math.max(armor / 5.0, armor - raw / (2.0 + toughness / 4.0))) / 25.0;
+        double damage = raw * (1.0 - reduction);
+        damage *= 1.0 - Math.min(0.8, 0.04 * protectionLevel(target));
+        if (target.hasEffect(net.minecraft.world.effect.MobEffects.DAMAGE_RESISTANCE)) {
+            var resistance = target.getEffect(net.minecraft.world.effect.MobEffects.DAMAGE_RESISTANCE);
+            damage *= Math.max(0.0, 1.0 - 0.2 * (resistance.getAmplifier() + 1));
+        }
+        return Math.max(0.0, damage);
+    }
+
+    /**
+     * Health the target can actually spend before the swing lands: absorption only counts while
+     * its effect outlives the attack cycle (a golden apple's Absorption IV otherwise expires
+     * mid-flight), and Regeneration is folded in as healing over the same window.
+     */
+    private double effectiveHealth(LivingEntity target) {
+        double hp = target.getHealth();
+        var absorption = target.getEffect(net.minecraft.world.effect.MobEffects.ABSORPTION);
+        if (absorption != null && absorption.getDuration() > 60) {
+            hp += target.getAbsorptionAmount();
+        }
+        var regeneration = target.getEffect(net.minecraft.world.effect.MobEffects.REGENERATION);
+        if (regeneration != null) {
+            // Roughly one health per 2.5 s for level I, scaled by the amplifier, over the cycle.
+            double perSecond = 0.4 * (regeneration.getAmplifier() + 1);
+            hp += perSecond * (estimatedCycleTicks() / 20.0);
+        }
+        return hp;
+    }
+
+    /** Ticks a charge cycle takes from launch to hit, used by the regeneration estimate. */
+    private int estimatedCycleTicks() {
+        int climb = (int) Math.ceil(Math.min(settings.autoChargeMax, 34.0) / 22.0);
+        int descent = 18;
+        return settings.hitInterval + climb + descent + 4;
+    }
+
+    /** Total Protection levels on the target's four armour slots (approximate EPF). */
+    private int protectionLevel(LivingEntity target) {
+        if (mc.level == null) {
+            return 0;
+        }
+        var registry = mc.level.registryAccess()
+                .registryOrThrow(net.minecraft.core.registries.Registries.ENCHANTMENT);
+        var protection = registry.getHolderOrThrow(
+                net.minecraft.world.item.enchantment.Enchantments.PROTECTION);
+        int total = 0;
+        for (var stack : target.getArmorSlots()) {
+            total += net.minecraft.world.item.enchantment.EnchantmentHelper
+                    .getItemEnchantmentLevel(protection, stack);
+        }
+        return total;
+    }
+
+    /** Breach level on the held mace; each level removes 15% of the target's armour points. */
+    private double breachLevel() {
+        if (mc.player == null || mc.level == null) {
+            return 0.0;
+        }
+        var stack = mc.player.getMainHandItem();
+        if (stack.isEmpty()) {
+            return 0.0;
+        }
+        var registry = mc.level.registryAccess()
+                .registryOrThrow(net.minecraft.core.registries.Registries.ENCHANTMENT);
+        var breach = registry.getHolderOrThrow(
+                net.minecraft.world.item.enchantment.Enchantments.BREACH);
+        return net.minecraft.world.item.enchantment.EnchantmentHelper
+                .getItemEnchantmentLevel(breach, stack);
     }
 
     /**
