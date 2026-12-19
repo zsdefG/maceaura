@@ -51,7 +51,9 @@ public final class MaceAuraClient implements ClientModInitializer {
         core = new MaceAura(settings, ui);
         AuraCommands commands = new AuraCommands(settings, core);
 
-        MaceApi.registerTab(new AuraTab(settings));
+        AuraTab tab = new AuraTab(settings);
+        MaceApi.registerTab(tab);
+        MaceApi.registerConfigModule(new AuraConfigModule(tab));
         String version = net.fabricmc.loader.api.FabricLoader.getInstance()
                 .getModContainer("maceaura")
                 .map(container -> container.getMetadata().getVersion().getFriendlyString())
@@ -63,6 +65,7 @@ public final class MaceAuraClient implements ClientModInitializer {
         new ChargeRunner(core).install();
         MaceApi.commands().register(commands.stats());
         MaceApi.commands().register(commands.reset());
+        MaceApi.commands().register(commands.config());
 
         System.out.println("[MaceAura] NightX API v" + MaceApi.API_VERSION + " ready; tab registered");
     }

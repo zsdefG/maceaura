@@ -1,5 +1,6 @@
 package dev.maceaura;
 
+import dev.macekill.api.Targeting;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -79,12 +80,29 @@ final class ChargeController {
         /** Movement packets per tick, one or two. See {@link #emit}. */
         int burst();
 
-        /** Whether a charge may put an elytra on for the climb. See {@link ElytraSupport}. */
+        /** Whether a charge may put an elytra on for the climb. See {@code EquipmentOverride}. */
         boolean elytraBoost();
+
+        /** Current scene label for /macekill debug diagnostics only. */
+        String sceneLabel();
 
         double maxHeight();
 
         double releaseHeight();
+
+        /**
+         * Whether the final approach to the release height should be stepped finely (2.0 / 1.0 /
+         * 0.5 block cues). On when either the countdown or the audio cue is enabled.
+         */
+        boolean releaseCues();
+
+        /**
+         * One release-countdown threshold just fired during the descent.
+         *
+         * @param index     0 = 2.0, 1 = 1.0, 2 = 0.5 blocks until release
+         * @param remaining distance left to the release height after this tick's packet
+         */
+        void releaseCue(int index, double remaining);
 
         boolean showHeight();
 
@@ -165,6 +183,15 @@ final class ChargeController {
      */
     private static final int MAX_PACKETS_PER_TICK = 4;
 
+    /**
+     * Safety cap on the packets the mod itself emits per client tick. The server allows five
+     * movement packets per tick; the client's own packet and the glide-start helper packet can
+     * share the starting tick, and two client ticks may merge into one server tick. Two per tick
+     * keeps every merge at four packets and never wraps q past five; three or four per tick is
+     * exactly the live configuration that produced "服务端纠正了位置" on every climb.
+     */
+    private static final int MAX_BURST_SAFE = 2;
+
     private static final long SERVER_TICK_NANOS = 50_000_000L;
 
     /** Base margin on the budget envelope; the sandbox accepted the 0.9 shape with and without a glide. */
@@ -222,10 +249,16 @@ final class ChargeController {
      */
     private static final long CLIMB_BUDGET_NANOS = 3_000_000_000L;
 
+    /** Distances to the release height that each get one cue (and one fine 0.5-block descent step). */
+    private static final double[] RELEASE_CUES = {2.0, 1.0, 0.5};
+
     private final Host host;
 
     /** True while the climb runs behind a started glide; see {@link #start}. */
     private boolean gliding;
+
+    /** The "elytra glide" chat line is printed once per session, not on every charge. */
+    private boolean glideNoteShown;
 
     /** Set by {@code MaceAura} when the landing has to line up with the attack cooldown. */
     private boolean releaseRequested;
@@ -284,6 +317,12 @@ final class ChargeController {
      */
     private int holdTicks;
 
+    /** Distance left to the release height, updated during the descent; NaN outside it. */
+    private double releaseRemaining = Double.NaN;
+
+    /** Bit i is set once threshold i ({@link #RELEASE_CUES}) has fired for the current descent. */
+    private int releaseCueMask;
+
     /** Throttles the "charge did not start" line; one per attempt is enough. */
     private int lastFailWarn = -1000;
 
@@ -318,6 +357,11 @@ final class ChargeController {
         return state != State.IDLE;
     }
 
+    /** True while the charge is running behind an elytra glide (300-block budget), for the HUD. */
+    boolean isGliding() {
+        return gliding;
+    }
+
     boolean isSendingOwn() {
         return sending;
     }
@@ -342,6 +386,22 @@ final class ChargeController {
     /** The release height the descent is aiming at; the landing ring uses it to say "now". */
     double releaseHeight() {
         return host.releaseHeight();
+    }
+
+    /** Distance to the release height while descending, or {@code NaN} when not descending. */
+    double releaseRemaining() {
+        return releaseRemaining;
+    }
+
+    /** Fires every threshold crossed on the way down, at most once per descent. */
+    private void fireReleaseCues(double remaining) {
+        for (int i = 0; i < RELEASE_CUES.length; i++) {
+            int bit = 1 << i;
+            if ((releaseCueMask & bit) == 0 && remaining <= RELEASE_CUES[i] + 1.0E-4) {
+                releaseCueMask |= bit;
+                host.releaseCue(i, remaining);
+            }
+        }
     }
 
     /**
@@ -399,6 +459,8 @@ final class ChargeController {
         // and keeping the latch set would start a fresh climb on the next tick without a new key
         // press - the opposite of what a correction is trying to tell us.
         armed = false;
+        releaseRemaining = Double.NaN;
+        releaseCueMask = 0;
     }
 
     /**
@@ -412,6 +474,10 @@ final class ChargeController {
               boolean keyDown, boolean enabled, boolean autoCharge) {
         ticks++;
         auto = autoCharge;
+        if (gliding) {
+            // Refresh the hold lease while the climb or descent rides the glide.
+            dev.macekill.api.EquipmentOverride.holdElytra(2000);
+        }
 
         if (keyDown && !keyWasDown) {
             armed = true;
@@ -502,6 +568,7 @@ final class ChargeController {
         lastZ = p.z;
         height = 0.0;
         descentFrom = 0.0;
+        releaseRemaining = Double.NaN;
         attackOnLand = false;
         state = State.RETURN;
         host.chargeMessage("服务端纠正了位置，蓄力中止；正在把服务端位置走回原地");
@@ -545,9 +612,16 @@ final class ChargeController {
         // A charge without a target is just a slow way to die. The lock is taken from the launch
         // point, and the descent is what closes the gap - so this range is the setting's, not the
         // 3.8 the final swing is limited to.
-        LivingEntity target = findTarget(player, world, player.getEyePosition(), host.chargeRange(), false);
+        // When the Target add-on owns targeting its 索敌距离 is the lock radius: charge climbs and
+        // drops onto the target, so it may start further away than the 3.8 block melee reach.
+        double lockRange = host.chargeRange();
+        var targetProvider = dev.macekill.api.MaceApi.targetProvider();
+        if (targetProvider != null) {
+            lockRange = Math.max(lockRange, targetProvider.range());
+        }
+        LivingEntity target = findTarget(player, world, player.getEyePosition(), lockRange, false);
         if (target == null) {
-            return String.format(Locale.ROOT, "%.1f 格内没有可打的目标", host.chargeRange());
+            return String.format(Locale.ROOT, "%.1f 格内没有可打的目标", lockRange);
         }
 
         double room = headroom(player, world, host.maxHeight());
@@ -558,15 +632,27 @@ final class ChargeController {
         // Elytra first: it changes both the reach per packet and whether the floating budget
         // applies at all, so the ceiling below has to be computed after it is known.
         gliding = false;
-        if (host.elytraBoost()) {
-            String why = ElytraSupport.get().wear(player);
+        boolean boostRequested = host.elytraBoost();
+        boolean chestHadElytra = dev.macekill.api.EquipmentOverride.chestHasElytra(player);
+        String elytraNote = "未请求（场景或开关禁止）";
+        if (boostRequested) {
+            String why = dev.macekill.api.EquipmentOverride.wearElytra(player, Minecraft.getInstance());
             if (why == null) {
                 gliding = true;
-                // Once per charge: the glide changes both the speed and the 80-tick ceiling, and a
-                // silent switch is indistinguishable from the feature not working at all.
-                host.chargeMessage("鞘翅蓄力：已滑翔，%.0f 格/tick，且不计 80 tick 悬空上限",
-                        GLIDE_REACH_DOUBLE);
+                elytraNote = chestHadElytra ? "已穿鞘翅，直接滑翔" : "换甲成功并滑翔";
+                // The elytra has to stay on for every tick of the climb: MaceKill's per-tick safety
+                // net shares this inventory state and would otherwise put the chestplate back on the
+                // very next client tick, ending the server-side glide (and its 300 budget).
+                dev.macekill.api.EquipmentOverride.holdElytra(2000);
+                // Once per session: the glide changes both the speed and the 80-tick ceiling, and
+                // printing it on every charge flooded chat/logs (100+ identical lines per session).
+                if (!glideNoteShown) {
+                    glideNoteShown = true;
+                    host.chargeMessage("鞘翅蓄力：已滑翔，%.0f 格/tick，且不计 80 tick 悬空上限",
+                            GLIDE_REACH_DOUBLE);
+                }
             } else {
+                elytraNote = "失败：" + why;
                 host.chargeMessage("鞘翅加速未生效：%s，本次按普通上限爬", why);
             }
         }
@@ -605,7 +691,14 @@ final class ChargeController {
         lastY = baseY;
         lastZ = origin.z;
         climbStartNanos = System.nanoTime();
+        releaseRemaining = Double.NaN;
+        releaseCueMask = 0;
         state = State.CLIMB;
+
+        dev.macekill.api.MaceApi.debugMessage(String.format(Locale.ROOT,
+                "蓄力起手：场景=%s 穿鞘翅前=%s 请求鞘翅加速=%s 结果=%s 实际滑翔=%s 上限=%.1f 步长=%.2f 包数=%d",
+                host.sceneLabel(), chestHadElytra, boostRequested, elytraNote, gliding,
+                max, host.step(), host.burst()));
 
         // Hovering on a fly module: the server has been counting floating ticks for as long as the
         // player has been in the air, and those ticks count against the same eighty this climb is
@@ -657,7 +750,7 @@ final class ChargeController {
         }
         gliding = false;
         if (player != null) {
-            ElytraSupport.get().restore(player);
+            dev.macekill.api.EquipmentOverride.restoreElytra(player, Minecraft.getInstance());
         }
     }
 
@@ -665,7 +758,21 @@ final class ChargeController {
         if (state != State.CLIMB) {
             return;
         }
+        // The glide must end BEFORE the descent, not right before the swing. LivingEntity#travel
+        // takes the elytra branch while isFallFlying(), and that branch calls checkSlowFallDistance()
+        // every server tick: as soon as the server copy's own deltaMovement.y is above -0.5 (any
+        // glide that is not sinking fast, i.e. most look angles) it clamps fallDistance to 1. With
+        // fallDistance clamped, MaceItem#canSmashAttack (fallDistance > 1.5 && !isFallFlying) is
+        // false at the hit and the smash bonus is 0 - a full charge then deals only the plain mace
+        // hit (live 2026-12-19: 255 hp dummy survived a full charge). Stopping here drops the
+        // descent to the 100 * q budget, which is why the descent step below is capped at step()
+        // instead of the glide reach.
+        boolean wasGliding = gliding;
         stopGlide();
+        dev.macekill.api.MaceApi.debugMessage(String.format(Locale.ROOT,
+                "蓄力下落：高度=%.1f 之前滑翔=%s 胸槽仍为鞘翅=%s 待还原换甲=%s",
+                height, wasGliding, dev.macekill.api.EquipmentOverride.chestHasElytra(player),
+                dev.macekill.api.EquipmentOverride.hasPendingElytra()));
         state = State.DESCENT;
         descentFrom = height;
         attackOnLand = attack;
@@ -693,30 +800,52 @@ final class ChargeController {
             targetZ = locked.getZ();
         }
 
+        releaseRemaining = Math.max(0.0, height - release);
         if (height - release > 1.0E-6) {
             // Walk towards the target while falling. fallDistance only looks at the vertical delta,
             // so the horizontal component costs nothing extra as long as the packet as a whole stays
             // inside the tick's budget. That is what makes a long-range smash possible at all.
-            double goalY = baseY + Math.max(release, height - host.step());
+            // The glide is already off (beginDescent), so the descent rides the 100 * q envelope:
+            // the per-tick step has to stay inside host.step() (9 by default), not the glide reach.
+            double descendStep = host.step();
+            if (host.releaseCues() && releaseRemaining > 0.0) {
+                // The 2.0 / 1.0 / 0.5 countdown thresholds need their own ticks: land on 2.0
+                // without jumping past it, then approach the release height in half-block steps
+                // so every cue fires on a separate tick instead of all three in the last one.
+                if (releaseRemaining > RELEASE_CUES[0]) {
+                    descendStep = Math.min(descendStep,
+                            Math.max(0.05, releaseRemaining - RELEASE_CUES[0]));
+                } else {
+                    descendStep = Math.min(descendStep, 0.5);
+                }
+            }
+            double goalY = baseY + Math.max(release, height - descendStep);
             if (segmentBlocked(player, world, lastX, lastY, lastZ, targetX, goalY, targetZ)) {
                 // A packet clipped by a block is answered with a teleport, and the client is left
                 // standing in the air: that is the correction seen whenever the drop crosses a
                 // roof or a canopy. Stop the drop instead of sending it.
+                stopGlide();
                 sendPos(connection, lastX, lastY + 0.05, lastZ, false);
                 lastY += 0.05;
                 state = State.RETURN;
+                releaseRemaining = Double.NaN;
                 host.chargeMessage("下落路径被方块挡住，蓄力中止");
                 return;
             }
             emit(connection, targetX, goalY, targetZ, false);
             height = lastY - baseY;
+            releaseRemaining = Math.max(0.0, height - release);
+            fireReleaseCues(releaseRemaining);
             if (height - release > 1.0E-6) {
-
                 return;
             }
         }
 
         height = release;
+        releaseRemaining = Double.NaN;
+        // Glide is already off since beginDescent; the call is kept as a no-op guard for paths that
+        // ever arrive here with it still on.
+        stopGlide();
         if (attackOnLand) {
             hit(player, world, connection);
         }
@@ -821,7 +950,9 @@ final class ChargeController {
         if (slots <= 0) {
             return;
         }
-        int n = Math.min(Math.max(1, host.burst()), slots);
+        // Never trust a saved setting here: burst 3-4 wraps q past the server's five-packet cap
+        // when two client ticks land in one server tick, which teleports the copy back down.
+        int n = Math.min(Math.min(Math.max(1, host.burst()), MAX_BURST_SAFE), slots);
 
         // The envelope, not a fixed step: packet k of a window may sit at sqrt(budget * k) from the
         // window's origin, where budget is 100 - or 300 while the glide is up. That is the server's
@@ -832,6 +963,13 @@ final class ChargeController {
         double budget = gliding ? 300.0 : 100.0;
         double safety = BUDGET_SAFETY * host.speed();
         double total = Math.sqrt(budget * (windowPackets + n)) * safety;
+        // Plain budget envelope alone allows 12.7 (100 budget) / 21 (300 budget) per burst, but
+        // two merged client ticks must also stay inside the same server tick's budget: that caps
+        // one burst's advance at REACH_DOUBLE (9) on foot and GLIDE_REACH_DOUBLE (12) gliding.
+        double burstReach = gliding
+                ? (n >= 2 ? GLIDE_REACH_DOUBLE : GLIDE_REACH_SINGLE)
+                : (n >= 2 ? REACH_DOUBLE : REACH_SINGLE);
+        total = Math.min(total, burstReach);
         double scale = distance > total ? total / distance : 1.0;
         double endX = lastX + dx * scale;
         double endY = lastY + dy * scale;
@@ -939,17 +1077,24 @@ final class ChargeController {
             return;
         }
 
-        HandSwitch hands = new HandSwitch();
+        dev.macekill.api.EquipmentOverride.MaceHand hands = new dev.macekill.api.EquipmentOverride.MaceHand();
         if (!hands.begin(player, connection)) {
             host.chargeMessage("蓄力落地：快捷栏里没有重锤");
             return;
         }
 
+        // Player#attack only applies the 1.5x crit when !isSprinting(). A charge is usually launched
+        // while running, so the server is told to stop sprinting for this one swing (the same
+        // preparation MaceKill's own spoofed hits use, gated by its forceCrit setting).
+        boolean crit = dev.macekill.api.MaceApi.beginExternalCrit();
         attacking = true;
         try {
             host.directAttack(target);
         } finally {
             attacking = false;
+            if (crit) {
+                dev.macekill.api.MaceApi.endExternalCrit();
+            }
             hands.end(player, connection);
         }
 
